@@ -469,6 +469,9 @@ const app=firebase.initializeApp({apiKey:"AIzaSyBa3VDlOtpnBFH5ox3_8C8DMIfN3gyDVM
 const db=firebase.firestore();
 const auth=firebase.auth();
 const storage=firebase.storage();
+// Each tab keeps its own login. With Firebase's default, logging in as another agent in one tab
+// silently switches the account of every other open tab too.
+const authReady=auth.setPersistence(firebase.auth.Auth.Persistence.SESSION).catch(e=>console.error('setPersistence error:',e));
 const ADMIN_UID="uoRD8bq0BzbzZDtHSNXfPHvLKhY2";
 
 // STATE
@@ -484,28 +487,49 @@ function genId(){return Math.random().toString(36).substr(2,6);}
 window.fmtNum=fmtNum;
 
 // HISTORY - stored in Firebase per user
-function getHistKey(){return auth.currentUser?'hist_'+auth.currentUser.uid:'hist_anon';}
+// sessionUid = agent who logged in on this tab. `hist` always belongs to that agent.
+let sessionUid=null,histLoaded=false;
+function sameSession(){return !!sessionUid&&!!auth.currentUser&&auth.currentUser.uid===sessionUid;}
+// Returns false if the list couldn't be read. On failure the last known list is kept:
+// a failed read must never look like an empty list.
 async function loadHist(){
-  if(!auth.currentUser){hist=[];return;}
+  if(!sameSession())return false;
+  const uid=sessionUid;
   try{
-    const timeoutPromise=new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),5000));
-    const snap=await Promise.race([db.collection('agentes').doc(auth.currentUser.uid).get(),timeoutPromise]);
+    const timeoutPromise=new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),15000));
+    const snap=await Promise.race([db.collection('agentes').doc(uid).get(),timeoutPromise]);
+    if(uid!==sessionUid)return false;
     hist=snap.exists?(snap.data().busquedas||[]):[];
-  }catch(e){hist=[];console.log('loadHist error:',e.message);}
+    histLoaded=true;
+    return true;
+  }catch(e){console.error('loadHist error:',e);return false;}
 }
-async function saveHist(){
-  if(!auth.currentUser)return;
-  try{await db.collection('agentes').doc(auth.currentUser.uid).set({busquedas:hist,uid:auth.currentUser.uid},{merge:true});}catch(e){console.error(e);}
+// Applies a change on top of the list currently stored in Firebase (not the copy in memory), so a
+// stale or empty copy can't overwrite it, and only ever in the account of this tab's agent.
+async function updateHist(change){
+  if(!sameSession())return false;
+  const uid=sessionUid,ref=db.collection('agentes').doc(uid);
+  try{
+    const next=await db.runTransaction(async tx=>{
+      const snap=await tx.get(ref);
+      const list=change(snap.exists?(snap.data().busquedas||[]):[]);
+      tx.set(ref,{busquedas:list,uid},{merge:true});
+      return list;
+    });
+    if(uid===sessionUid){hist=next;histLoaded=true;}
+    return true;
+  }catch(e){console.error('updateHist error:',e);toast('⚠ No se pudo actualizar tu lista. Revisá tu conexión.');return false;}
 }
 async function addHist(id,name){
-  hist=hist.filter(h=>h.id!==id);
-  hist.unshift({id,name,date:new Date().toLocaleDateString('es-AR'),status:'proceso',alert:false});
-  if(hist.length>100)hist=hist.slice(0,100);
-  await saveHist();
+  const item={id,name,date:new Date().toLocaleDateString('es-AR'),status:'proceso',alert:false};
+  return updateHist(list=>[item,...list.filter(h=>h.id!==id)].slice(0,100));
 }
-async function setHistStatus(id,s){const h=hist.find(h=>h.id===id);if(h){h.status=s;await saveHist();}}
-async function setHistAlert(id,v){const h=hist.find(h=>h.id===id);if(h){h.alert=v;await saveHist();}}
-async function delHist(id){hist=hist.filter(h=>h.id!==id);await saveHist();}
+async function setHistStatus(id,s){return updateHist(list=>list.map(h=>h.id===id?{...h,status:s}:h));}
+async function setHistAlert(id,v){
+  const h=hist.find(h=>h.id===id);if(!h||!!h.alert===v)return;
+  return updateHist(list=>list.map(h=>h.id===id?{...h,alert:v}:h));
+}
+async function delHist(id){return updateHist(list=>list.filter(h=>h.id!==id));}
 
 // FIREBASE
 async function saveFB(){
@@ -525,13 +549,28 @@ async function saveFB(){
     }
     return p;
   });
+  // Safety net: several "small" base64 images together can still push the whole document over
+  // Firestore's 1MB limit (happens whenever Storage uploads are failing, e.g. quota exceeded).
+  // Strip the largest base64 images one by one until the document fits, instead of letting the
+  // entire save fail silently and losing every property in it.
+  const payload={cNom,props,vd,noDisp,iA,mI,updatedAt:Date.now()};
+  const MAX_BYTES=950000;
+  let size=new Blob([JSON.stringify(payload)]).size;
+  if(size>MAX_BYTES){
+    let strippedAny=false;
+    const order=props.map((p,i)=>({i,len:p.img&&p.img.startsWith('data:')?p.img.length:0})).sort((a,b)=>b.len-a.len);
+    for(const {i,len} of order){
+      if(size<=MAX_BYTES||len===0)break;
+      props[i]={...props[i],img:''};
+      strippedAny=true;
+      size=new Blob([JSON.stringify(payload)]).size;
+    }
+    if(strippedAny)toast('⚠ Algunas imágenes eran muy pesadas y no se guardaron (subilas de nuevo con mejor conexión)');
+  }
   try{
     // IMPORTANT: only update agent-owned fields. Never overwrite est/mot/sbMot/con/conResp
     // which are owned by the client. Use update() with merge to be safe.
-    await db.collection('busquedas').doc(sid).set(
-      {cNom,props,vd,noDisp,iA,mI,updatedAt:Date.now()},
-      {merge:true}
-    );
+    await db.collection('busquedas').doc(sid).set(payload,{merge:true});
   }catch(e){
     console.error('saveFB error:',e);
     toast('⚠ Error al guardar. Revisá tu conexión.');
@@ -559,26 +598,30 @@ function subscribe(){
 
 // NAV
 window.goHome=function(){if(unsub){unsub();unsub=null;}sid=null;props=[];est={};vd={};mot={};cNom='';iA=1;mI=1;iF=1;imgD='';isAgent=false;show('screen-home');}
-window.showDashboard=async function(){
-  if(auth.currentUser){
-    await loadHist();renderDash();
-    const adminPanel=$('admin-panel');
-    if(adminPanel) adminPanel.style.display=auth.currentUser.uid===ADMIN_UID?'block':'none';
-    if(auth.currentUser.uid===ADMIN_UID) loadUsers();
-    show('screen-dashboard');
-  } else {
-    show('screen-login');
-  }
-}
-window.backToDash=async function(){
+function resetSearchState(){
   if(unsub){unsub();unsub=null;}
-  sid=null;props=[];est={};vd={};mot={};cNom='';iA=1;mI=1;iF=1;imgD='';isAgent=false;viewMode='load';
-  await loadHist();renderDash();
-  const adminPanel=$('admin-panel');
-  if(adminPanel&&auth.currentUser) adminPanel.style.display=auth.currentUser.uid===ADMIN_UID?'block':'none';
-  if(auth.currentUser&&auth.currentUser.uid===ADMIN_UID) loadUsers();
-  show('screen-dashboard');
+  sid=null;props=[];est={};vd={};mot={};sbMot={};noDisp={};con={};conResp={};cNom='';iA=1;mI=1;iF=1;imgD='';isAgent=false;viewMode='load';
 }
+// The session ended or now belongs to another agent: clear everything and ask to log in again.
+function endSession(msg){
+  resetSearchState();sessionUid=null;hist=[];histLoaded=false;
+  $('dash-list').innerHTML='';$('admin-panel').style.display='none';
+  show('screen-login');if(msg)toast(msg);
+}
+window.showDashboard=async function(){
+  if(!sameSession()){endSession('Volvé a iniciar sesión');return;}
+  showLoad(true);
+  const ok=await loadHist();
+  showLoad(false);
+  if(!sameSession())return;
+  renderDash();
+  const isAdmin=sessionUid===ADMIN_UID;
+  $('admin-panel').style.display=isAdmin?'block':'none';
+  if(isAdmin)loadUsers();
+  show('screen-dashboard');
+  if(!ok&&histLoaded)toast('⚠ Sin conexión: la lista puede estar desactualizada');
+}
+window.backToDash=async function(){resetSearchState();await showDashboard();}
 window.startNewSearch=async function(){
   sid=genId();props=[];est={};vd={};mot={};sbMot={};noDisp={};con={};conResp={};cNom='';iA=1;mI=1;imgD='';isAgent=true;viewMode='load';
   $('ci').value='';$('link-box-wrap').style.display='none';$('agent-title').textContent='Nueva búsqueda';
@@ -598,6 +641,7 @@ window.filterDash=function(f,btn){dashFilter=f;document.querySelectorAll('.filte
 window.filterDashSearch=function(v){dashSearchTerm=v;renderDash();}
 function renderDash(){
   const el=$('dash-list');
+  if(!histLoaded){el.innerHTML='<div class="empty-msg">No se pudieron cargar tus búsquedas. Siguen guardadas.<br><br><button class="btn-action" onclick="showDashboard()">Reintentar</button></div>';return;}
   let filtered=dashFilter==='all'?hist:hist.filter(h=>h.status===dashFilter);
   const term=dashSearchTerm.trim().toLowerCase();
   if(term)filtered=filtered.filter(h=>h.name.toLowerCase().includes(term));
@@ -615,6 +659,7 @@ function renderDash(){
         <button class="status-badge ${st.c}" onclick="toggleSS('${h.id}')">${st.l} ▾</button>
         <button class="btn-action" onclick="openSearch('${h.id}','${h.name}')">Editar</button>
         <button class="btn-action" onclick="openResp('${h.id}','${h.name}')">Ver respuestas</button>
+        <button class="btn-action" onclick="unlistSearch('${h.id}','${h.name}')">Quitar de mi lista</button>
         <button class="btn-action btn-action-red" onclick="delSearch('${h.id}','${h.name}')">Eliminar</button>
       </div>
       <div class="status-selector" id="ss-${h.id}">
@@ -628,10 +673,22 @@ function renderDash(){
 }
 window.toggleSS=id=>{const el=$('ss-'+id);if(el)el.classList.toggle('open');}
 window.chStatus=async(id,s)=>{await setHistStatus(id,s);const el=$('ss-'+id);if(el)el.classList.remove('open');renderDash();}
-window.delSearch=async(id,name)=>{
-  if(!confirm(`¿Eliminar la búsqueda de ${name}? No se puede deshacer.`))return;
+// Only removes it from this agent's list: the search, its link and its photos stay intact.
+window.unlistSearch=async(id,name)=>{
+  if(!confirm(`¿Quitar a ${name} de tu lista? La búsqueda y el link del cliente siguen funcionando.`))return;
   showLoad(true);
-  try{await db.collection('busquedas').doc(id).delete();await delHist(id);renderDash();toast('Búsqueda eliminada');}
+  if(await delHist(id)){renderDash();toast('Quitada de tu lista');}
+  showLoad(false);
+}
+window.delSearch=async(id,name)=>{
+  if(!confirm(`¿Eliminar la búsqueda de ${name}? Se borra para todos, también para el cliente. No se puede deshacer.`))return;
+  showLoad(true);
+  try{
+    await db.collection('busquedas').doc(id).delete();await delHist(id);
+    // Free up Storage quota: this search's photos are no longer reachable from any document.
+    try{const list=await storage.ref('prop-images/'+id).listAll();await Promise.all(list.items.map(it=>it.delete()));}catch(e){console.error('storage cleanup error:',e);}
+    renderDash();toast('Búsqueda eliminada');
+  }
   catch(e){toast('Error al eliminar');}
   showLoad(false);
 }
@@ -1446,6 +1503,7 @@ let currentUserIsAdmin = false;
 auth.onAuthStateChanged(user => {
   currentUser = user;
   currentUserIsAdmin = user && user.uid === ADMIN_UID;
+  if(sessionUid && (!user || user.uid !== sessionUid)) endSession('Tu sesión cambió. Volvé a iniciar sesión');
 });
 
 window.doLogin = async function(){
@@ -1458,13 +1516,11 @@ window.doLogin = async function(){
   errEl.style.display='none';
   showLoad(true);
   try{
-    await auth.signInWithEmailAndPassword(email, pass);
-    await loadHist();
-    renderDash();
-    const adminPanel = $('admin-panel');
-    if(adminPanel) adminPanel.style.display = auth.currentUser.uid===ADMIN_UID ? 'block' : 'none';
-    if(auth.currentUser.uid===ADMIN_UID) loadUsers();
-    show('screen-dashboard');
+    sessionUid = null; hist = []; histLoaded = false;
+    await authReady;
+    const cred = await auth.signInWithEmailAndPassword(email, pass);
+    sessionUid = cred.user.uid;
+    await showDashboard();
   }catch(e){
     errEl.textContent='Usuario o contraseña incorrectos';
     errEl.style.display='block';
@@ -1476,6 +1532,7 @@ window.doLogin = async function(){
 
 window.doLogout = async function(){
   if(!confirm('¿Cerrar sesión?')) return;
+  sessionUid=null;hist=[];histLoaded=false;resetSearchState();
   await auth.signOut();
   $('login-email').value='';$('login-pass').value='';
   show('screen-home');
