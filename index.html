@@ -285,6 +285,10 @@ body{font-family:'DM Sans',sans-serif;background:var(--cream);color:var(--carbon
     </div>
   </div>
   <div class="dash-body">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px">
+      <div id="dash-account" style="font-size:12px;color:var(--muted);min-width:0;overflow:hidden;text-overflow:ellipsis"></div>
+      <button class="btn-action" style="flex-shrink:0" onclick="refreshDash()">↻ Actualizar</button>
+    </div>
     <input type="text" class="exp-input" id="dash-search" placeholder="🔎 Buscar por nombre de cliente..." oninput="filterDashSearch(this.value)" style="margin-bottom:10px"/>
     <div class="filter-row" id="filter-row">
       <button class="filter-btn active" onclick="filterDash('all',this)">Todas</button>
@@ -605,7 +609,7 @@ function resetSearchState(){
 // The session ended or now belongs to another agent: clear everything and ask to log in again.
 function endSession(msg){
   resetSearchState();sessionUid=null;hist=[];histLoaded=false;
-  $('dash-list').innerHTML='';$('admin-panel').style.display='none';
+  $('dash-list').innerHTML='';$('dash-account').textContent='';$('admin-panel').style.display='none';
   show('screen-login');if(msg)toast(msg);
 }
 window.showDashboard=async function(){
@@ -614,13 +618,16 @@ window.showDashboard=async function(){
   const ok=await loadHist();
   showLoad(false);
   if(!sameSession())return;
+  $('dash-account').textContent='Usuario: '+(auth.currentUser.email||'');
   renderDash();
   const isAdmin=sessionUid===ADMIN_UID;
   $('admin-panel').style.display=isAdmin?'block':'none';
   if(isAdmin)loadUsers();
   show('screen-dashboard');
   if(!ok&&histLoaded)toast('⚠ Sin conexión: la lista puede estar desactualizada');
+  return ok;
 }
+window.refreshDash=async function(){if(await showDashboard())toast('✓ Lista actualizada');}
 window.backToDash=async function(){resetSearchState();await showDashboard();}
 window.startNewSearch=async function(){
   sid=genId();props=[];est={};vd={};mot={};sbMot={};noDisp={};con={};conResp={};cNom='';iA=1;mI=1;imgD='';isAgent=true;viewMode='load';
